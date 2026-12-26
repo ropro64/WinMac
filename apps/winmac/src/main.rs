@@ -5,6 +5,8 @@
 
 mod census;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod cull_area;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod far_shadows;
 mod gi_ultra;
 #[cfg(windows)]
