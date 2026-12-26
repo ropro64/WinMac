@@ -620,7 +620,7 @@ impl MetalHeap {
         let mut kept = (!late_entries()).then(|| kept.get_or_insert_with(KeptTextures::new));
         let (forgot, frame) = (super::super::views_forgot(), crate::frame::current());
         // Held to the end: a wrap that goes waits, and then finds every slot made from it noted.
-        let _building = crate::metal::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+        let _building = crate::metal::memory::BUILDING.read();
         let epoch = crate::metal::memory::move_epoch().wrapping_add(ROWS_EPOCH.load(Ordering::Acquire));
         let pins = crate::metal::memory::pins_serial();
         let out = Out {
