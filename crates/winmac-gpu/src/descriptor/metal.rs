@@ -3495,7 +3495,7 @@ fn texture_entry_of(
         crate::metal::texture::note_lod_clamp(&t, clamp);
         crate::metal::texture::note_view_words(&t, d);
         if clamp.is_finite() && clamp > 0.0 {
-            (clamp - level as f32).max(0.0).to_bits()
+            (clamp - level.max(t.drop) as f32).max(0.0).to_bits()
         } else {
             0
         }

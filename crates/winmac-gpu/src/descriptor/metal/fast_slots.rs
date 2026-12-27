@@ -1265,7 +1265,7 @@ mod tests {
             h.sync_indices(&mut [(5, rec.as_ptr() as u64)]);
             let wrap = h.slot_wraps[5].load(Ordering::Relaxed);
             assert_ne!(wrap, 0);
-            let _building = memory::BUILDING.write().unwrap_or_else(|e| e.into_inner());
+            let _building = memory::BUILDING.write();
             let (any, _) = forget_uses_batch(&[wrap], ForgetMode::KeepLive);
             assert!(any, "the slot is found");
             assert_eq!((held(&h, 5).key, h.slot_wraps[5].load(Ordering::Relaxed)), (FORGOTTEN_KEY, 0));

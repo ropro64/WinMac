@@ -3755,7 +3755,7 @@ mod tests {
         }
         impl Drop for Cleanup {
             fn drop(&mut self) {
-                let mut wraps = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+                let mut wraps = WRAPS.write();
                 wraps.remove(&self.base);
                 wraps.remove(&(self.base + self.page));
                 let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
@@ -3778,7 +3778,7 @@ mod tests {
         };
         let _cleanup = Cleanup { base, page: PAGE };
         {
-            let mut wraps = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+            let mut wraps = WRAPS.write();
             wraps.insert(base, mk(PAGE, 0x1001, 0x1000_0000, Some(1), 96_001));
             wraps.insert(base + PAGE, mk(PAGE, 0x1002, 0x2000_0000, Some(2), 96_002));
             let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());

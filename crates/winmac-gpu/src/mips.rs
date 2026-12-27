@@ -236,8 +236,13 @@ type Hashes = BTreeMap<(u32, u32), (u64, Kind, bool)>;
 struct Change {
     /// Its number in the handle's changes.
     id: u64,
-    /// The first title level the handle holds once it is complete.
+    /// The first title level the handle holds once it is complete (clamped by
+    /// `WINMAC_MIPS_MAX_DIM` when active).
     first: u32,
+    /// The first title level requested by the title before any dimension cap
+    /// (`WINMAC_MIPS_MAX_DIM`): used for `shifted_layout` and clamped-read
+    /// recognition in `detile`.
+    raw_first: u32,
     /// The title levels it brings, `[from, to)`: those the handle did not
     /// hold before it (none for a drop).
     new: (u32, u32),
@@ -372,7 +377,7 @@ struct Check {
     key: [u32; 14],
     kind: Kind,
     shifted: bool,
-    first: u32,
+    raw_first: u32,
     new: (u32, u32),
     shape: Arc<Shape>,
     hosted: Arc<Hosted>,
@@ -495,10 +500,11 @@ fn record_in(slots: &mut [Slot], handle: u64) -> Result<&mut Record, usize> {
     slot.record.as_mut().ok_or(STALE)
 }
 
-/// Opens a change of `r` to the levels from `first` on, bringing `new`:
-/// with the store's texture of its name if it has one (no read), else a
+/// Opens a change of `r` to the levels from `first` on (requested as
+/// `raw_first` by the title before any `WINMAC_MIPS_MAX_DIM` cap), bringing
+/// `new`: with the store's texture of its name if it has one (no read), else a
 /// texture of its own.
-fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
+fn open_change(store: &mut Store, r: &mut Record, first: u32, raw_first: u32, new: (u32, u32)) {
     let shape = mipcard::handle_shape(&r.key, first);
     let name = r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name { path: c.path, index: c.index, first });
     let found = match (&shape, name) {
@@ -524,6 +530,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     r.changes.push_back(Change {
         id,
         first,
+        raw_first,
         new,
         shape,
         hosted,
@@ -540,6 +547,47 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
 /// The levels of `r`'s description.
 fn levels_of(r: &Record) -> u32 {
     mipcard::handle_shape(&r.key, 0).map_or(0, |s| s.layout().desc.mips)
+}
+
+/// Minimum mip level to retain for `desc` under `WINMAC_MIPS_MAX_DIM`.
+/// Applies only to 2D non-`cpu_read` mip chains (`mips >= 4`) exceeding
+/// `max_dim`, always preserving at least 4 mip levels.
+fn mip_floor_for_max_dim(desc: &winmac_formats::texture::Desc, cpu_read: bool, max_dim: u32) -> u32 {
+    if max_dim == 0
+        || cpu_read
+        || desc.dimension != winmac_formats::texture::Dimension::Tex2d
+        || desc.mips < 4
+    {
+        return 0;
+    }
+    let mut dim = desc.width.max(desc.height);
+    if dim <= max_dim {
+        return 0;
+    }
+    let max_drop = desc.mips - 4;
+    let mut floor = 0u32;
+    while floor < max_drop && dim > max_dim {
+        dim = (dim >> 1).max(1);
+        floor += 1;
+    }
+    floor
+}
+
+fn mip_floor(r: &Record) -> u32 {
+    let limit = max_dim();
+    if limit == 0 || r.range.cpu_read {
+        return 0;
+    }
+    mipcard::handle_shape(&r.key, 0)
+        .map_or(0, |s| mip_floor_for_max_dim(&s.layout().desc, r.range.cpu_read, limit))
+}
+
+fn clamp_first(req_first: u32, floor: u32, mips: u32) -> u32 {
+    if mips > 0 {
+        req_first.max(floor).min(mips - 1)
+    } else {
+        req_first
+    }
 }
 
 /// A handle for `range`, with a host texture of its levels being filled: the
@@ -566,8 +614,11 @@ pub fn hand_out(range: &Range) -> u64 {
         loaded: None,
     };
     let mips = levels_of(&record);
+    let floor = mip_floor(&record);
+    let first = clamp_first(range.first, floor, mips);
+    record.target = first;
     with_mips(|m| {
-        open_change(&mut m.store, &mut record, range.first, (range.first, mips.max(range.first)));
+        open_change(&mut m.store, &mut record, first, range.first, (first, mips.max(first)));
         insert(m, record)
     })
 }
@@ -628,19 +679,27 @@ pub fn set_levels(handle: u64, first: u32) {
             return premise(kind, || format!("set_levels({handle:#x}, {first})"));
         }
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
+        let mips = levels_of(r);
+        let floor = mip_floor(r);
+        let clamped = clamp_first(first, floor, mips);
         let before = r.target;
-        add(if first < before { GROWN } else { SHRUNK }, 1);
-        open_change(&mut m.store, r, first, (first, before.max(first)));
+        add(if clamped < before { GROWN } else { SHRUNK }, 1);
+        open_change(&mut m.store, r, clamped, first, (clamped, before.max(clamped)));
     });
 }
 
 /// Whether the front end makes the storage reads of the handle's open
 /// change: not for one whose texture was found in the store (but with
-/// [`kept_check`], which reads it to compare). A handle not known reads, as
-/// before ([`read_into`] counts it).
+/// [`kept_check`], which reads it to compare), nor for one whose requested
+/// growth was completely clamped away by `WINMAC_MIPS_MAX_DIM` (no new levels
+/// needed). A handle not known reads, as before ([`read_into`] counts it).
 pub fn wants_reads(handle: u64) -> bool {
     with_mips_read(|m| match m.map(|m| mip_record_ref(m, handle)) {
-        Some(Ok(r)) => kept_check() || !r.changes.back().is_some_and(|c| !c.issued && c.found),
+        Some(Ok(r)) => match r.changes.back().filter(|c| !c.issued) {
+            Some(c) if c.new.0 >= c.new.1 => false,
+            Some(c) if c.found && !kept_check() => false,
+            _ => true,
+        },
         _ => true,
     })
 }
@@ -691,7 +750,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                                 key,
                                 kind,
                                 shifted,
-                                first: c.first,
+                                raw_first: c.raw_first,
                                 new: c.new,
                                 shape,
                                 hosted,
@@ -922,7 +981,16 @@ pub fn landed(into: Destination, ok: bool) {
     // The buffer, once all its bytes have landed, with what its change
     // needs for the detiling (or, a read for the check, the found texture).
     enum Work {
-        Change { id: u64, shape: Arc<Shape>, hosted: Arc<Hosted>, new: (u32, u32), cpu: bool, image: Image, origin: (Kind, bool) },
+        Change {
+            id: u64,
+            shape: Arc<Shape>,
+            hosted: Arc<Hosted>,
+            raw_first: u32,
+            new: (u32, u32),
+            cpu: bool,
+            image: Image,
+            origin: (Kind, bool),
+        },
         Check(Box<Check>, Image),
     }
     type Image = Option<(Option<winmac_formats::texture::Layout>, u32)>;
@@ -975,7 +1043,8 @@ pub fn landed(into: Destination, ok: bool) {
             if b.failed {
                 return None;
             }
-            let image = (check.shifted && check.first > 0).then(|| (shifted_layout(&check.key, check.first), check.first));
+            let image = (check.shifted && check.raw_first > 0)
+                .then(|| (shifted_layout(&check.key, check.raw_first), check.raw_first));
             return Some((b, Work::Check(check, image)));
         }
         let Ok(r) = record_in(&mut m.slots, handle) else { return None };
@@ -984,8 +1053,12 @@ pub fn landed(into: Destination, ok: bool) {
         let origin = (r.range.kind, r.range.shifted);
         let c = r.changes.iter_mut().find(|c| c.id == id)?;
         if let (Some(shape), Some(hosted), false) = (c.shape.clone(), c.hosted.clone(), b.failed) {
-            let image = (r.range.shifted && c.first > 0).then(|| (shifted_layout(&r.key, c.first), c.first));
-            return Some((b, Work::Change { id, shape, hosted, new: c.new, cpu, image, origin }));
+            let image = (r.range.shifted && c.raw_first > 0)
+                .then(|| (shifted_layout(&r.key, c.raw_first), c.raw_first));
+            return Some((
+                b,
+                Work::Change { id, shape, hosted, raw_first: c.raw_first, new: c.new, cpu, image, origin },
+            ));
         }
         // (Nothing to detile: the change goes on without it.)
         c.open -= 1;
@@ -1012,14 +1085,25 @@ pub fn landed(into: Destination, ok: bool) {
     let (id, d, shape, new, origin) = match work {
         Work::Check(check, image) => {
             let image = shifted_image(image);
-            let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true);
+            let d = detile(
+                &check.shape,
+                &check.hosted,
+                check.raw_first,
+                check.new,
+                b.offset,
+                bytes,
+                false,
+                image.as_ref(),
+                DETILED_BYTES,
+                true,
+            );
             // (Its upload is not queued: the found texture stays as it is.)
             compare(&check, handle, &d.hashes);
             return;
         }
-        Work::Change { id, shape, hosted, new, cpu, image, origin } => {
+        Work::Change { id, shape, hosted, raw_first, new, cpu, image, origin } => {
             let image = shifted_image(image);
-            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            let d = detile(&shape, &hosted, raw_first, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
             (id, d, shape, new, origin)
         }
     };
@@ -1176,6 +1260,7 @@ fn rows_of(layout: &winmac_formats::texture::Layout, level: u32) -> (u64, u64, u
 fn detile(
     shape: &Shape,
     hosted: &Arc<Hosted>,
+    raw_first: u32,
     new: (u32, u32),
     offset: u64,
     bytes: &[u8],
@@ -1214,7 +1299,22 @@ fn detile(
         }
     }
     if pieces.is_empty() {
-        d.misplaced = true;
+        // When `WINMAC_MIPS_MAX_DIM` clamped out levels `raw_first..new.0`, a
+        // separate read of a clamped-out level (e.g. multi-slice in-place jump)
+        // legitimately holds no pieces of `new`; ignore it without flagging `PLACE`.
+        let clamped_read = raw_first < new.0
+            && (raw_first.max(shift)..new.0.min(layout.desc.mips + shift)).any(|level| {
+                (0..slices).any(|slice| {
+                    if whole {
+                        return true;
+                    }
+                    let (a, b) = place(layout, level - shift, slice);
+                    a >= offset && b <= end
+                })
+            });
+        if !clamped_read {
+            d.misplaced = true;
+        }
         return d;
     }
     // Each piece's rows in the staging memory, from its start.
@@ -1677,6 +1777,7 @@ fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
 /// matching `evict_unused`'s excess-only eviction policy instead of clearing
 /// the entire cache to zero on minor over-target excursions. Still reaches
 /// zero once `over` meets or exceeds the ceiling.
+#[cfg(test)]
 fn kept_limit_under_pressure(target: u64, cap: Option<u64>, over: u64) -> u64 {
     kept_limit(target, cap).saturating_sub(over)
 }
@@ -2350,6 +2451,34 @@ pub fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("WINMAC_MIPS_ON_CARD").is_some_and(|v| !v.is_empty() && v != "0"))
 }
 
+/// `WINMAC_MIPS_MAX_DIM=<px>` (off/0 unless set; non-zero clamped `>= 256`):
+/// caps the maximum retained dimension of 2D non-`cpu_read` mip-handle
+/// textures (`mips >= 4`) to lower VRAM and GPU sampling bandwidth.
+fn max_dim() -> u32 {
+    static MAX: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        let px = parse_max_dim(std::env::var("WINMAC_MIPS_MAX_DIM").ok().as_deref());
+        if px > 0 {
+            tracing::info!(px, "mip handles: max streamed texture dimension capped (WINMAC_MIPS_MAX_DIM)");
+        }
+        px
+    })
+}
+
+fn parse_max_dim(value: Option<&str>) -> u32 {
+    let raw = match value {
+        Some(v) => v.trim(),
+        None => return 0,
+    };
+    if raw.is_empty() || raw == "0" {
+        return 0;
+    }
+    match raw.parse::<u32>() {
+        Ok(px) if px > 0 => px.max(256),
+        _ => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2433,7 +2562,7 @@ mod tests {
         let shape = mipcard::handle_shape(&desc(), 0).unwrap();
         let hosted = Hosted::for_handle(&shape).unwrap();
         let bytes = vec![0x5a; shape.layout().size as usize];
-        let d = detile(&shape, &hosted, (0, 1), 0, &bytes, true, None, DETILED_BYTES, false);
+        let d = detile(&shape, &hosted, 0, (0, 1), 0, &bytes, true, None, DETILED_BYTES, false);
         assert_eq!(d.done, [(0, 0)]);
         assert_eq!(d.cpu, [(0, vec![0x5a; 64 * 64 * 8])]);
         assert!(d.upload.is_none());
@@ -2553,5 +2682,78 @@ mod tests {
         assert_eq!((r.slices, r.size, r.mips[0].offset), (1, b - a, 0));
         // 64 rows of 64 blocks of 8 bytes.
         assert_eq!(rows_of(&layout, 0), (512, 512 * 64, 1));
+    }
+
+    #[test]
+    fn max_dim_floor_clamps_large_2d_mips_and_exempts_special_textures() {
+        use winmac_formats::texture::{Desc, Dimension, Swizzle};
+        let mk = |dimension, width, height, mips| Desc {
+            dimension,
+            width,
+            height,
+            depth: 1,
+            mips,
+            samples: 1,
+            element_bytes: 8,
+            block: 4,
+            swizzle: Swizzle::SW_64KB_S_X,
+        };
+        assert_eq!(parse_max_dim(None), 0);
+        assert_eq!(parse_max_dim(Some("0")), 0);
+        assert_eq!(parse_max_dim(Some("128")), 256);
+        assert_eq!(parse_max_dim(Some(" 1024 ")), 1024);
+
+        assert_eq!(mip_floor_for_max_dim(&mk(Dimension::Tex2d, 2048, 2048, 12), false, 0), 0);
+        assert_eq!(mip_floor_for_max_dim(&mk(Dimension::Tex2d, 1024, 1024, 11), false, 1024), 0);
+        assert_eq!(mip_floor_for_max_dim(&mk(Dimension::Tex2d, 2048, 2048, 12), false, 1024), 1);
+        assert_eq!(mip_floor_for_max_dim(&mk(Dimension::Tex2d, 2048, 1024, 12), false, 1024), 1);
+        assert_eq!(mip_floor_for_max_dim(&mk(Dimension::Tex2d, 4096, 4096, 13), false, 1024), 2);
+        // Preserves at least 4 mip levels even on shallow chains.
+        assert_eq!(mip_floor_for_max_dim(&mk(Dimension::Tex2d, 4096, 4096, 5), false, 1024), 1);
+        assert_eq!(mip_floor_for_max_dim(&mk(Dimension::Tex2d, 4096, 4096, 4), false, 1024), 0);
+        // Exempts cpu_read, <4 mips (UI/atlases), and 3D volumes.
+        assert_eq!(mip_floor_for_max_dim(&mk(Dimension::Tex2d, 2048, 2048, 12), true, 1024), 0);
+        assert_eq!(mip_floor_for_max_dim(&mk(Dimension::Tex2d, 2048, 2048, 3), false, 1024), 0);
+        assert_eq!(mip_floor_for_max_dim(&mk(Dimension::Tex3d, 2048, 2048, 12), false, 1024), 0);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn clamped_detile_uses_raw_shifted_layout_and_ignores_clamped_level_reads() {
+        // 256x256 BC1 (9 mips), title shifted to raw_first=1 (128x128), clamped to first=2 (64x64).
+        let key = desc();
+        let shape = mipcard::handle_shape(&key, 2).unwrap();
+        let hosted = Hosted::for_handle(&shape).unwrap();
+        let shifted = shifted_layout(&key, 1).expect("shifted layout at raw_first=1");
+        let bytes = vec![0x33u8; shifted.size as usize];
+        let image = (shifted.clone(), 1u32);
+        let d = detile(&shape, &hosted, 1, (2, 9), 0, &bytes, false, Some(&image), DETILED_BYTES, false);
+        assert!(!d.misplaced, "shifted read at raw_first=1 detiling clamped levels 2..9 must succeed");
+        assert_eq!(d.done, (2..9).map(|l| (l, 0)).collect::<Vec<_>>());
+
+        // Separate in-place read of clamped-out level 0 when new=(1, 2) must not trigger misplaced.
+        let full = mipcard::placed_layout(&key).unwrap();
+        let (a0, b0) = place(&full, 0, 0);
+        let shape1 = mipcard::handle_shape(&key, 1).unwrap();
+        let hosted1 = Hosted::for_handle(&shape1).unwrap();
+        let lvl0 = vec![0u8; (b0 - a0) as usize];
+        let d0 = detile(&shape1, &hosted1, 0, (1, 2), a0, &lvl0, false, None, DETILED_BYTES, false);
+        assert!(!d0.misplaced, "clamped-out level-0 read must be ignored cleanly");
+        assert!(d0.done.is_empty());
+    }
+
+    #[test]
+    fn clamped_level_read_is_ignored_without_misplaced() {
+        // Separate in-place read of clamped-out level 0 returns before staging
+        // (runs on both native and Windows targets) without setting misplaced.
+        let key = desc();
+        let full = mipcard::placed_layout(&key).unwrap();
+        let (a0, b0) = place(&full, 0, 0);
+        let shape1 = mipcard::handle_shape(&key, 1).unwrap();
+        let hosted1 = Hosted::for_handle(&shape1).unwrap();
+        let lvl0 = vec![0u8; (b0 - a0) as usize];
+        let d0 = detile(&shape1, &hosted1, 0, (1, 2), a0, &lvl0, false, None, DETILED_BYTES, false);
+        assert!(!d0.misplaced, "clamped-out level-0 read must be ignored cleanly");
+        assert!(d0.done.is_empty());
     }
 }
